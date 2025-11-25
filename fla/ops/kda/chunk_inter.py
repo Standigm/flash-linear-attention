@@ -118,8 +118,7 @@ def chunk_kda_bwd_kernel_inter(
     b_dgk *= exp(b_gn)
     b_dq *= scale
     b_dq = b_dq * exp(b_g)
-    m_t = i_t * BT + tl.arange(0, BT) < T
-    b_dk = b_dk * tl.where(m_t[:, None], exp(b_gn[None, :] - b_g), 0)
+    b_dk = b_dk * exp(b_gn[None, :] - b_g)
 
     p_q = tl.make_block_ptr(q, (T, K), (H*K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0))
     p_k = tl.make_block_ptr(k, (T, K), (H*K, 1), (i_t * BT, i_k * BK), (BT, BK), (1, 0))
@@ -150,13 +149,11 @@ def chunk_kda_bwd_dqkwg(
     scale: float | None = None,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
-    chunk_indices: torch.LongTensor | None = None,
 ):
     B, T, H, K, V = *k.shape, v.shape[-1]
-    BT = chunk_size
+    BT = min(chunk_size, max(16, triton.next_power_of_2(T)))
 
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+    chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size) if cu_seqlens is not None else None
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     dq = torch.empty_like(q, dtype=torch.float)

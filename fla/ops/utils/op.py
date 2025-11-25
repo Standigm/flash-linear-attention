@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as tldevice
 
-from fla.utils import IS_GATHER_SUPPORTED
+from fla.utils import is_gather_supported
 
 if os.environ.get('FLA_USE_FAST_OPS', '0') == '1':
     exp = tldevice.fast_expf
@@ -20,7 +20,12 @@ else:
     log2 = tl.log2
 
 
-if not IS_GATHER_SUPPORTED:
+@triton.jit
+def safe_exp(x):
+    return exp(tl.where(x <= 0, x, float('-inf')))
+
+
+if not is_gather_supported:
     @triton.jit
     def gather(src, index, axis, _builder=None):
         """

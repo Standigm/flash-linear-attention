@@ -1,10 +1,10 @@
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
+
 import torch
 import triton
 import triton.language as tl
 
-from fla.ops.kda.chunk_intra_token_parallel import chunk_kda_fwd_intra_token_parallel
 from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices, solve_tril
 from fla.ops.utils.op import exp
 from fla.utils import autotune_cache_kwargs
@@ -16,7 +16,7 @@ from fla.utils import autotune_cache_kwargs
 @triton.autotune(
     configs=[
         triton.Config({'BK': BK}, num_warps=num_warps, num_stages=num_stages)
-        for BK in [16, 32, 64]
+        for BK in [32, 64]
         for num_warps in [1, 2, 4, 8]
         for num_stages in [2, 3, 4]
     ],
@@ -39,13 +39,13 @@ def chunk_kda_fwd_kernel_intra_sub_inter(
     K: tl.constexpr,
     BT: tl.constexpr,
     BC: tl.constexpr,
-    BC2: tl.constexpr,
     BK: tl.constexpr,
     NC: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_i, i_t, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_t, i_c, i_bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_b, i_h = i_bh // H, i_bh % H
+    i_i, i_j = i_c // NC, i_c % NC
     if IS_VARLEN:
         i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(chunk_indices + i_t * 2 + 1).to(tl.int32)
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
@@ -53,11 +53,9 @@ def chunk_kda_fwd_kernel_intra_sub_inter(
     else:
         bos, eos = i_b * T, i_b * T + T
 
-    tl.static_assert(NC <= 4, "This kernel is specialized for NC <= 4")
-
-    i_ti = i_t * BT + i_i * BC
-    i_tn = i_ti + BC2
-    if i_ti >= T:
+    if i_t * BT + i_i * BC >= T:
+        return
+    if i_i <= i_j:
         return
 
     q += (bos * H + i_h) * K
@@ -66,95 +64,42 @@ def chunk_kda_fwd_kernel_intra_sub_inter(
     Aqk += (bos * H + i_h) * BT
     Akk += (bos * H + i_h) * BT
 
-    p_b = tl.make_block_ptr(beta + bos * H + i_h, (T,), (H,), (i_ti,), (BC,), (0,))
+    p_b = tl.make_block_ptr(beta + bos * H + i_h, (T,), (H,), (i_t * BT + i_i * BC,), (BC,), (0,))
     b_b = tl.load(p_b, boundary_check=(0,))
 
     b_Aqk = tl.zeros([BC, BC], dtype=tl.float32)
     b_Akk = tl.zeros([BC, BC], dtype=tl.float32)
-
-    b_Aqk0 = tl.zeros([BC, BC], dtype=tl.float32)
-    b_Akk0 = tl.zeros([BC, BC], dtype=tl.float32)
-    b_Aqk1 = tl.zeros([BC, BC], dtype=tl.float32)
-    b_Akk1 = tl.zeros([BC, BC], dtype=tl.float32)
-    b_Aqk2 = tl.zeros([BC, BC], dtype=tl.float32)
-    b_Akk2 = tl.zeros([BC, BC], dtype=tl.float32)
     for i_k in range(tl.cdiv(K, BK)):
-        p_q = tl.make_block_ptr(q, (T, K), (H*K, 1), (i_ti, i_k * BK), (BC, BK), (1, 0))
-        p_k = tl.make_block_ptr(k, (T, K), (H*K, 1), (i_ti, i_k * BK), (BC, BK), (1, 0))
-        p_g = tl.make_block_ptr(g, (T, K), (H*K, 1), (i_ti, i_k * BK), (BC, BK), (1, 0))
+        p_q = tl.make_block_ptr(q, (T, K), (H*K, 1), (i_t * BT + i_i * BC, i_k * BK), (BC, BK), (1, 0))
+        p_k = tl.make_block_ptr(k, (T, K), (H*K, 1), (i_t * BT + i_i * BC, i_k * BK), (BC, BK), (1, 0))
+        p_g = tl.make_block_ptr(g, (T, K), (H*K, 1), (i_t * BT + i_i * BC, i_k * BK), (BC, BK), (1, 0))
+        b_kt = tl.make_block_ptr(k, (K, T), (1, H*K), (i_k * BK, i_t * BT + i_j * BC), (BK, BC), (0, 1))
+        p_gk = tl.make_block_ptr(g, (K, T), (1, H*K), (i_k * BK, i_t * BT + i_j * BC), (BK, BC), (0, 1))
+
         o_k = i_k * BK + tl.arange(0, BK)
         m_k = o_k < K
-
-        # [BC, BK]
-        b_q = tl.load(p_q, boundary_check=(0, 1))
-        b_k = tl.load(p_k, boundary_check=(0, 1))
-        b_g = tl.load(p_g, boundary_check=(0, 1))
         # [BK,]
-        b_gn = tl.load(g + i_ti * H*K + o_k, mask=m_k, other=0)
+        b_gn = tl.load(g + (i_t * BT + i_i * BC) * H*K + o_k, mask=m_k, other=0)
         # [BC, BK]
-        b_gqk = exp(b_g - b_gn[None, :])
-        b_qg = b_q * b_gqk
-        b_kg = b_k * b_gqk
-        if i_i > 0:
-            p_kt0 = tl.make_block_ptr(k, (K, T), (1, H*K), (i_k * BK, i_t * BT), (BK, BC), (0, 1))
-            p_gk0 = tl.make_block_ptr(g, (K, T), (1, H*K), (i_k * BK, i_t * BT), (BK, BC), (0, 1))
-            b_kt0 = tl.load(p_kt0, boundary_check=(0, 1))
-            b_gk0 = tl.load(p_gk0, boundary_check=(0, 1))
-            b_ktg0 = b_kt0 * exp(b_gn[:, None] - b_gk0)
-            b_Aqk0 += tl.dot(b_qg, b_ktg0)
-            b_Akk0 += tl.dot(b_kg, b_ktg0)
-        if i_i > 1:
-            p_kt1 = tl.make_block_ptr(k, (K, T), (1, H*K), (i_k * BK, i_t * BT + BC), (BK, BC), (0, 1))
-            p_gk1 = tl.make_block_ptr(g, (K, T), (1, H*K), (i_k * BK, i_t * BT + BC), (BK, BC), (0, 1))
-            b_gk1 = tl.load(p_gk1, boundary_check=(0, 1))
-            b_kt1 = tl.load(p_kt1, boundary_check=(0, 1))
-            b_ktg1 = b_kt1 * exp(b_gn[:, None] - b_gk1)
-            b_Aqk1 += tl.dot(b_qg, b_ktg1)
-            b_Akk1 += tl.dot(b_kg, b_ktg1)
-        if i_i > 2:
-            p_kt2 = tl.make_block_ptr(k, (K, T), (1, H*K), (i_k * BK, i_t * BT + 2 * BC), (BK, BC), (0, 1))
-            p_gk2 = tl.make_block_ptr(g, (K, T), (1, H*K), (i_k * BK, i_t * BT + 2 * BC), (BK, BC), (0, 1))
-            b_gk2 = tl.load(p_gk2, boundary_check=(0, 1))
-            b_kt2 = tl.load(p_kt2, boundary_check=(0, 1))
-            b_ktg2 = b_kt2 * exp(b_gn[:, None] - b_gk2)
-            b_Aqk2 += tl.dot(b_qg, b_ktg2)
-            b_Akk2 += tl.dot(b_kg, b_ktg2)
+        b_g = tl.load(p_g, boundary_check=(0, 1))
+        b_k = tl.load(p_k, boundary_check=(0, 1)) * exp(b_g - b_gn[None, :])
+        # [BK, BC]
+        b_gk = tl.load(p_gk, boundary_check=(0, 1))
+        b_kt = tl.load(b_kt, boundary_check=(0, 1))
+        # [BC, BC]
+        b_ktg = b_kt * exp(b_gn[:, None] - b_gk)
+        b_Akk += tl.dot(b_k, b_ktg)
 
-        if i_tn < T:
-            b_gn2 = tl.load(g + i_tn * H*K + o_k, mask=m_k, other=0)
-            b_gqk2 = exp(b_g - b_gn2[None, :])
-            b_ktg = tl.trans(b_k * exp(b_gn2[None, :] - b_g))
-            b_Aqk += tl.dot(b_q * b_gqk2, b_ktg)
-            b_Akk += tl.dot(b_k * b_gqk2, b_ktg)
+        b_q = tl.load(p_q, boundary_check=(0, 1))
+        b_qg = b_q * exp(b_g - b_gn[None, :]) * scale
+        b_Aqk += tl.dot(b_qg, b_ktg)
 
-    if i_i > 0:
-        p_Aqk0 = tl.make_block_ptr(Aqk, (T, BT), (H*BT, 1), (i_t * BT + i_i * BC, 0), (BC, BC), (1, 0))
-        p_Akk0 = tl.make_block_ptr(Akk, (T, BT), (H*BT, 1), (i_t * BT + i_i * BC, 0), (BC, BC), (1, 0))
-        tl.store(p_Aqk0, (b_Aqk0 * scale).to(Aqk.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akk0, (b_Akk0 * b_b[:, None]).to(Akk.dtype.element_ty), boundary_check=(0, 1))
-    if i_i > 1:
-        p_Aqk1 = tl.make_block_ptr(Aqk, (T, BT), (H*BT, 1), (i_t * BT + i_i * BC, BC), (BC, BC), (1, 0))
-        p_Akk1 = tl.make_block_ptr(Akk, (T, BT), (H*BT, 1), (i_t * BT + i_i * BC, BC), (BC, BC), (1, 0))
-        tl.store(p_Aqk1, (b_Aqk1 * scale).to(Aqk.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akk1, (b_Akk1 * b_b[:, None]).to(Akk.dtype.element_ty), boundary_check=(0, 1))
-    if i_i > 2:
-        p_Aqk2 = tl.make_block_ptr(Aqk, (T, BT), (H*BT, 1), (i_t * BT + i_i * BC, 2 * BC), (BC, BC), (1, 0))
-        p_Akk2 = tl.make_block_ptr(Akk, (T, BT), (H*BT, 1), (i_t * BT + i_i * BC, 2 * BC), (BC, BC), (1, 0))
-        tl.store(p_Aqk2, (b_Aqk2 * scale).to(Aqk.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akk2, (b_Akk2 * b_b[:, None]).to(Akk.dtype.element_ty), boundary_check=(0, 1))
+    b_Akk *= b_b[:, None]
 
-    if i_tn >= T:
-        return
-    o_i = tl.arange(0, BC)
-    m_A = (o_i >= BC2)[:, None] & (o_i < BC2)
-
-    b_Aqk = tl.where(m_A, b_Aqk * scale, 0.)
-    b_Akk = tl.where(m_A, b_Akk * b_b[:, None], 0.)
-
-    p_Aqk = tl.make_block_ptr(Aqk, (T, BT), (H*BT, 1), (i_t * BT + i_i * BC, i_i * BC), (BC, BC), (1, 0))
-    p_Akk = tl.make_block_ptr(Akk, (T, BT), (H*BT, 1), (i_t * BT + i_i * BC, i_i * BC), (BC, BC), (1, 0))
-    tl.store(p_Aqk, b_Aqk.to(Aqk.dtype.element_ty), boundary_check=(0, 1))
+    p_Akk = tl.make_block_ptr(Akk, (T, BT), (H*BT, 1), (i_t * BT + i_i * BC, i_j * BC), (BC, BC), (1, 0))
     tl.store(p_Akk, b_Akk.to(Akk.dtype.element_ty), boundary_check=(0, 1))
+    p_Aqk = tl.make_block_ptr(Aqk, (T, BT), (H*BT, 1), (i_t * BT + i_i * BC, i_j * BC), (BC, BC), (1, 0))
+    tl.store(p_Aqk, b_Aqk.to(Aqk.dtype.element_ty), boundary_check=(0, 1))
 
 
 @triton.heuristics({
@@ -203,42 +148,33 @@ def chunk_kda_fwd_kernel_intra_sub_intra(
     o_k = tl.arange(0, BK)
     m_k = o_k < K
     m_A = (i_t * BT + i_i * BC + o_i) < T
-    o_A = (i_t * BT + i_i * BC + o_i) * H*BT + i_i * BC
+    o_A = (bos + i_t * BT + i_i * BC + o_i) * H*BT + i_h * BT + i_i * BC
 
-    q += (bos * H + i_h) * K
-    k += (bos * H + i_h) * K
-    g += (bos * H + i_h) * K
-    beta += bos * H + i_h
-    Aqk += (bos * H + i_h) * BT
-    Akk += (bos * H + i_h) * BT
-
-    p_q = tl.make_block_ptr(q, (T, K), (H*K, 1), (i_t * BT + i_i * BC, 0), (BC, BK), (1, 0))
-    p_k = tl.make_block_ptr(k, (T, K), (H*K, 1), (i_t * BT + i_i * BC, 0), (BC, BK), (1, 0))
-    p_g = tl.make_block_ptr(g, (T, K), (H*K, 1), (i_t * BT + i_i * BC, 0), (BC, BK), (1, 0))
+    p_q = tl.make_block_ptr(q + (bos * H + i_h) * K, (T, K), (H*K, 1), (i_t * BT + i_i * BC, 0), (BC, BK), (1, 0))
+    p_k = tl.make_block_ptr(k + (bos * H + i_h) * K, (T, K), (H*K, 1), (i_t * BT + i_i * BC, 0), (BC, BK), (1, 0))
+    p_g = tl.make_block_ptr(g + (bos * H + i_h) * K, (T, K), (H*K, 1), (i_t * BT + i_i * BC, 0), (BC, BK), (1, 0))
     b_q = tl.load(p_q, boundary_check=(0, 1))
     b_k = tl.load(p_k, boundary_check=(0, 1))
     b_g = tl.load(p_g, boundary_check=(0, 1))
 
-    b_k = b_k * tl.load(beta + (i_t * BT + i_i * BC + o_i) * H, mask=m_A, other=0)[:, None]
+    p_b = beta + (bos + i_t * BT + i_i * BC + o_i) * H + i_h
+    b_k = b_k * tl.load(p_b, mask=m_A, other=0)[:, None]
 
-    p_kt = k + (i_t * BT + i_i * BC) * H*K + o_k
-    p_gk = g + (i_t * BT + i_i * BC) * H*K + o_k
+    p_kt = k + (bos + i_t * BT + i_i * BC) * H*K + i_h * K + o_k
+    p_gk = g + (bos + i_t * BT + i_i * BC) * H*K + i_h * K + o_k
 
     for j in range(0, min(BC, T - i_t * BT - i_i * BC)):
         b_kt = tl.load(p_kt, mask=m_k, other=0).to(tl.float32)
         b_gk = tl.load(p_gk, mask=m_k, other=0).to(tl.float32)
         b_ktg = b_kt[None, :] * exp(b_g - b_gk[None, :])
-        b_Aqk = tl.sum(b_q * b_ktg, 1) * scale
+        b_Aqk = tl.sum(b_q * b_ktg, 1)
+        b_Aqk = tl.where(o_i >= j, b_Aqk * scale, 0.)
         b_Akk = tl.sum(b_k * b_ktg, 1)
+        b_Akk = tl.where(o_i > j, b_Akk, 0.)
         tl.store(Aqk + o_A + j, b_Aqk, mask=m_A)
         tl.store(Akk + o_A + j, b_Akk, mask=m_A)
         p_kt += H*K
         p_gk += H*K
-
-    tl.debug_barrier()
-    b_A = tl.zeros([BC, BC], dtype=tl.float32)
-    tl.store(Aqk + o_A[:, None] + o_i, b_A, mask=m_A[:, None] & (o_i[:, None] < o_i))
-    tl.store(Akk + o_A[:, None] + o_i, b_A, mask=m_A[:, None] & (o_i[:, None] <= o_i))
 
 
 @triton.heuristics({
@@ -456,9 +392,7 @@ def chunk_kda_fwd_intra(
     scale: float | None = None,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
-    chunk_indices: torch.LongTensor | None = None,
     output_dtype: torch.dtype = torch.float32,
-    use_token_parallel: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     r"""
     Args:
@@ -479,8 +413,6 @@ def chunk_kda_fwd_intra(
             The chunk size. Default: 64.
         output_dtype (torch.dtype):
             The dtype of the output tensor. Default: `torch.float32`
-        use_token_parallel (bool):
-            Whether to use token-parallel implementation for sub_intra. Default: `True`.
 
     Returns:
         Aqk (torch.Tensor):
@@ -491,18 +423,16 @@ def chunk_kda_fwd_intra(
     B, T, H, K = k.shape
     assert K <= 256
     BT = chunk_size
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+    chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
-    BC, BC2 = 16, 8
+    BC = min(16, BT)
     NC = triton.cdiv(BT, BC)
     BK = max(triton.next_power_of_2(K), 16)
 
-    Aqk = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
-    Akk = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
-
-    grid = (NC, NT, B * H)
+    Aqk = torch.zeros(B, T, H, BT, device=k.device, dtype=output_dtype)
+    Akk = torch.zeros(B, T, H, BT, device=k.device, dtype=output_dtype)
+    grid = (NT, NC * NC, B * H)
     chunk_kda_fwd_kernel_intra_sub_inter[grid](
         q=q,
         k=k,
@@ -518,49 +448,30 @@ def chunk_kda_fwd_intra(
         K=K,
         BT=BT,
         BC=BC,
-        BC2=BC2,
         NC=NC,
     )
 
-    if use_token_parallel:
-        # Token-parallel implementation for sub_intra (each token gets its own block)
-        chunk_kda_fwd_intra_token_parallel(
-            q=q,
-            k=k,
-            gk=gk,
-            beta=beta,
-            Aqk=Aqk,
-            Akk=Akk,
-            scale=scale,
-            cu_seqlens=cu_seqlens,
-            chunk_size=BT,
-            sub_chunk_size=BC2,
-        )
-    else:
-        # Original sub-chunk based implementation
-        grid = (NT, NC, B * H)
-        chunk_kda_fwd_kernel_intra_sub_intra[grid](
-            q=q,
-            k=k,
-            g=gk,
-            beta=beta,
-            Aqk=Aqk,
-            Akk=Akk,
-            scale=scale,
-            cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
-            T=T,
-            H=H,
-            K=K,
-            BT=BT,
-            BC=BC2,
-            BK=BK,
-        )
-
+    grid = (NT, NC, B * H)
+    chunk_kda_fwd_kernel_intra_sub_intra[grid](
+        q=q,
+        k=k,
+        g=gk,
+        beta=beta,
+        Aqk=Aqk,
+        Akk=Akk,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        T=T,
+        H=H,
+        K=K,
+        BT=BT,
+        BC=BC,
+        BK=BK,
+    )
     Akk = solve_tril(
         A=Akk,
         cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
         output_dtype=k.dtype,
     )
     return Aqk, Akk
@@ -578,16 +489,14 @@ def chunk_kda_bwd_intra(
     db: torch.Tensor,
     dg: torch.Tensor,
     cu_seqlens: torch.LongTensor | None = None,
-    chunk_indices: torch.LongTensor | None = None,
     chunk_size: int = 64,
 ):
     B, T, H, K = k.shape
     BT = chunk_size
     BC = min(16, BT)
-    BK = min(32, triton.next_power_of_2(K))
+    BK = min(64, triton.next_power_of_2(K))
 
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+    chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size) if cu_seqlens is not None else None
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     NC = triton.cdiv(BT, BC)
     NK = triton.cdiv(K, BK)
@@ -624,12 +533,6 @@ def chunk_kda_bwd_intra(
     dq = dq2
     dk = dk2
     db = db2.sum(0).add_(db)
-    dg = chunk_local_cumsum(
-        dg2.add_(dg),
-        chunk_size=chunk_size,
-        reverse=True,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-    )
+    dg = chunk_local_cumsum(dg2.add_(dg), chunk_size=chunk_size, reverse=True, cu_seqlens=cu_seqlens)
 
     return dq, dk2, db, dg
